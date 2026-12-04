@@ -95,6 +95,15 @@ The device starts with a compact JSON hello:
 Binary frames are little-endian mono PCM16. The device sends `wake` and
 `interrupt` control messages. The gateway sends `phase` and `flush` messages.
 
+## Releases and changelog
+
+The gateway is a Home Assistant add-on. Home Assistant shows its
+`live_voice_gateway/CHANGELOG.md` when the add-on updates. This firmware has no
+update dialog of its own. When a firmware change needs the gateway, or the
+gateway needs a newer firmware, say so in the gateway's changelog entry for that
+version. See "Releasing a new version" in the
+[LiveVoiceGateway README](https://github.com/SandorDrift23/LiveVoiceGateway#releasing-a-new-version).
+
 ## Upstream software
 
 This project builds on ESPHome and references:
