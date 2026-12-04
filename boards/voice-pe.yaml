@@ -3,7 +3,7 @@
 substitutions:
   name: live-voice-pe
   friendly_name: Live Voice PE
-  va_url: "ws://192.168.178.20:8080/"
+  va_url: "ws://homeassistant.local:8080/" 
   hidden_ssid: "false"
 
 esphome:
@@ -194,6 +194,14 @@ live_voice:
   input_rate: 16000
   output_rate: 24000
   aec_verified: false
+  on_phase:
+    - if:
+        condition:
+          lambda: 'return phase == "credit";'
+        then:
+          # The gateway reports that the OpenAI credit is used up. The LED ring
+          # shows the pink animation for five seconds from now.
+          - lambda: 'id(credit_until) = millis() + 5000;'
 
 micro_wake_word:
   id: wake
@@ -290,6 +298,20 @@ script:
     mode: restart
     then:
       - lambda: |-
+          if (millis() < id(credit_until)) {
+            // Three pink dots turn once around the ring, one LED every 50 ms.
+            auto *ring = static_cast<light::AddressableLight *>(id(led_ring).get_output());
+            int leds = ring->size();
+            int head = id(led_pulse) % leds;
+            for (int i = 0; i < leds; i++) {
+              bool dot = (i - head + leds) % (leds / 3) == 0;
+              (*ring)[i] = dot ? esphome::Color(255, 40, 180) : esphome::Color(0, 0, 0);
+            }
+            ring->schedule_show();
+            id(led_pulse) = (head + 1) % leds;
+            id(led_mode) = 4;
+            return;
+          }
           int mode = 0;
           if (!id(voice).is_connected()) {
             mode = 1;
@@ -327,6 +349,10 @@ globals:
     initial_value: "-1"
   - id: led_pulse
     type: int
+    restore_value: no
+    initial_value: "0"
+  - id: credit_until
+    type: unsigned long
     restore_value: no
     initial_value: "0"
   - id: volume_level

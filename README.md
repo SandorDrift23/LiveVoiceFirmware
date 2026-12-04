@@ -65,8 +65,8 @@ Microphone data is on GPIO43 and speaker data is on GPIO44. The DSP output is
 band-limited to 8 kHz, so a decimator keeps one frame in three and the gateway
 receives 16 kHz. Playback is 24 kHz from the gateway, resampled to 48 kHz.
 The image embeds Seeed I2S master firmware **1.0.9** and writes it over I²C
-when the chip version differs. The AIC3104 digital volume is set on boot. AEC
-stays the firmware default and is reported as unverified.
+when the chip version differs. AEC stays the firmware default and is reported
+as unverified.
 
 A factory board still running the USB firmware cannot take that I²C update.
 Flash `respeaker_xvf3800_i2s_master_v1.0.9_48k.bin` once with `dfu-util` on the
@@ -74,8 +74,12 @@ XMOS USB-C port, then flash this ESPHome image on the XIAO port. Later 1.0.9
 updates happen at boot. Do not flash the USB 2.x images; they have no I²S
 output and no I²C update path.
 
-The ring follows the Voice PE status colours: red while the gateway is down,
-orange while muted, a pulse during a conversation, and off while idle.
+The device page has a wake-word select (Alexa, Okay Nabu, Hey Jarvis, Hey
+Mycroft; Stop stays active), a volume slider from 10 to 100 percent, and a
+Start listening button. The ring follows status colours, and shows a blue bar
+for two seconds after a volume change. A short press of the mute button starts
+or stops listening. A long press mutes. The 3.5 mm jack has no detect line the
+ESP can read.
 
 This configuration has **not been compiled and has not been tested on a
 ReSpeaker**.

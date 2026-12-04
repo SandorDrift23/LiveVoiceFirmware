@@ -293,6 +293,11 @@ void LiveVoice::handle_text_(const std::string &payload) {
     this->defer([this]() { this->set_phase_("idle"); });
     return;
   }
+  if (payload.find("\"phase\":\"credit\"") != std::string::npos) {
+    // Shown by the on_phase trigger in the board YAML. It does not end the session.
+    this->defer([this]() { this->set_phase_("credit"); });
+    return;
+  }
   const bool listening = payload.find("\"phase\":\"listening\"") != std::string::npos;
   const bool speaking = payload.find("\"phase\":\"speaking\"") != std::string::npos;
   if (listening || speaking) {
@@ -354,13 +359,28 @@ void LiveVoice::write_playback_(const uint8_t *data, size_t length) {
 }
 
 void LiveVoice::on_mic_data_(const std::vector<uint8_t> &samples) {
-  if (!this->streaming_.load() || samples.size() < 8)
+  if (!this->streaming_.load() || samples.empty())
     return;
-  const auto *input = reinterpret_cast<const int32_t *>(samples.data());
-  size_t frames = (samples.size() / 4) / 2;
+  // The callback is whatever the microphone publishes. Voice PE is 32-bit
+  // stereo. The ReSpeaker decimator publishes 16-bit stereo. Reading either
+  // as 32-bit and shifting 16 bits keeps only the second channel, and only
+  // every other frame.
+  const audio::AudioStreamInfo info = this->microphone_->get_audio_stream_info();
+  const size_t bytes_per_sample = info.samples_to_bytes(1);
+  const uint8_t channels = info.get_channels();
+  if (bytes_per_sample == 0 || channels == 0)
+    return;
+  const size_t frame_bytes = bytes_per_sample * channels;
+  const size_t frames = samples.size() / frame_bytes;
+  if (frames == 0)
+    return;
+  const uint8_t channel = this->mic_channel_ < channels ? this->mic_channel_ : 0;
   this->mono_.resize(frames);
-  for (size_t index = 0; index < frames; index++)
-    this->mono_[index] = static_cast<int16_t>(input[index * 2 + this->mic_channel_] >> 16);
+  for (size_t index = 0; index < frames; index++) {
+    const uint8_t *sample = samples.data() + index * frame_bytes + static_cast<size_t>(channel) * bytes_per_sample;
+    const int32_t q31 = audio::unpack_audio_sample_to_q31(sample, bytes_per_sample);
+    this->mono_[index] = static_cast<int16_t>(q31 >> 16);
+  }
   this->mic_queue_push_(reinterpret_cast<const uint8_t *>(this->mono_.data()), frames * sizeof(int16_t));
 }
 

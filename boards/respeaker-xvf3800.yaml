@@ -12,9 +12,15 @@
 # Hold Mute while connecting power if the chip does not enumerate. The red
 # LED blinks in that safe mode. Do not flash the USB 2.x images.
 #
-# The 12-LED ring is on the XVF, not a GPIO. Status matches Voice PE: red
-# while the gateway is down, orange while muted, a pulse during a
-# conversation, and off while idle.
+# The 12-LED ring is on the XVF. Status is red while the gateway is down,
+# orange while muted, a pulse during a conversation, and off while idle.
+# A volume change shows a blue bar for two seconds, one LED at 10% through
+# all 12 at 100%. When the OpenAI credit is used up, three pink dots turn once
+# around the ring for five seconds.
+#
+# The onboard Mute button is not a GPIO. Firmware 1.0.9 mutes on every press
+# unless MUTE_FUNCTION_ENABLE is cleared after boot. Short press then starts
+# or stops listening. A long press toggles mute.
 #
 # Not yet tested on ReSpeaker hardware. AEC is the firmware default and is
 # still reported as unverified.
@@ -33,15 +39,31 @@ esphome:
   min_version: 2026.10.0
   project:
     name: livevoice.respeaker-xvf3800
-    version: "0.2.1"
+    version: "0.3.7"
   on_boot:
     priority: 200
     then:
-      # Speaker start unmutes the AIC3104 while its volume is still 0, which
-      # writes full attenuation. Set a moderate level after the DSP is up.
       - delay: 2s
-      - lambda: "id(voice_dac).set_volume(0.60f);"
+      # Command 8 is one byte: 0 disables the chip's own mute. It resets every boot.
+      - lambda: |-
+          uint8_t mute_fn[] = {36, 8, 1, 0x00};
+          if (id(internal_i2c).write(0x2C, mute_fn, sizeof(mute_fn)) != i2c::ERROR_OK) {
+            ESP_LOGW("respeaker", "Could not write MUTE_FUNCTION_ENABLE");
+            return;
+          }
+          uint8_t req[] = {36, (uint8_t) (8 | 0x80), 2};
+          uint8_t resp[2] = {0xFF, 0xFF};
+          if (id(internal_i2c).write(0x2C, req, sizeof(req), false) != i2c::ERROR_OK ||
+              id(internal_i2c).read(0x2C, resp, sizeof(resp)) != i2c::ERROR_OK) {
+            ESP_LOGW("respeaker", "Could not read MUTE_FUNCTION_ENABLE");
+            return;
+          }
+          ESP_LOGI("respeaker", "MUTE_FUNCTION_ENABLE status %u value %u", resp[0], resp[1]);
+      - script.execute: apply_volume
       - micro_wake_word.start:
+      - script.execute:
+          id: apply_wake_word
+          choice: !lambda "return id(wake_word_choice).current_option();"
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -62,22 +84,19 @@ psram:
   speed: 80MHz
 
 wifi:
-  ssid: ${wifi_ssid}
-  password: ${wifi_password}
-  fast_connect: ${hidden_ssid}
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+  fast_connect: false
   power_save_mode: none
 
 logger:
-  level: INFO
+  level: DEBUG
+  logs:
+    respeaker_xvf3800: INFO
 
 api:
   encryption:
-    key: ${api_key}
-
-ota:
-  - platform: esphome
-    password: ${ota_password}
-
+    key: !secret live_voice_respeaker__encryption_key
 i2c:
   - id: internal_i2c
     sda: GPIO5
@@ -120,6 +139,7 @@ microphone:
     id: board_mics
     microphone:
       microphone: i2s_mics_raw
+      bits_per_sample: 16
       channels: [0, 1]
 
 speaker:
@@ -173,18 +193,22 @@ respeaker_xvf3800:
   dfu_version:
     name: XVF3800 firmware
     update_interval: 120s
-  # The DSP mutes on a press by itself. This only stops playback immediately
-  # instead of waiting for the mute-switch poll.
+  # The chip still mutes on a press. A short press clears that over I2C and
+  # listens. A long press forces mute.
   mute_button:
     id: mute_button
     internal: true
     update_interval: 50ms
-    on_press:
-      - if:
-          condition:
-            lambda: "return id(voice).is_streaming();"
-          then:
-            - lambda: "id(voice).send_interrupt();"
+    on_multi_click:
+      - timing:
+          - ON for at most 500ms
+        then:
+          - script.execute: begin_listening
+      - timing:
+          - ON for at least 800ms
+        then:
+          - lambda: "id(mic_mute).publish_state(false);"
+          - switch.turn_on: mic_mute
   firmware:
     url: https://github.com/formatBCE/Respeaker-XVF3800-ESPHome-integration/raw/${xvf_ref}/respeaker_xvf3800_i2s_master_v1.0.9_48k.bin
     version: "1.0.9"
@@ -208,33 +232,50 @@ external_components:
       ref: ${decimator_ref}
     components: [decimator]
 
-# Channel 0 is the AEC comms output. The component writes that route on boot.
-# Channel 1 is the ASR beam and is not used here.
+# Channel 0 is the comms tap: noise suppression and AGC, made for a phone call.
+# Channel 1 is the ASR tap, the one tuned for recognition. Both the gateway
+# and the wake word use it. The speaker can leak in, because this tap has no AEC.
 live_voice:
   id: voice
   url: ${va_url}
   device: respeaker_xvf3800
   microphone: board_mics
-  mic_channel: 0
+  mic_channel: 1
   speaker: voice_speaker
   input_rate: 16000
   output_rate: 24000
   aec_verified: false
+  on_phase:
+    - if:
+        condition:
+          lambda: 'return phase == "credit";'
+        then:
+          # The gateway reports that the OpenAI credit is used up. The LED ring
+          # shows the pink animation for five seconds from now.
+          - lambda: 'id(credit_until) = millis() + 5000;'
 
 micro_wake_word:
   id: wake
   microphone:
     microphone: board_mics
-    channels: 0
+    channels: 1
   stop_after_detection: false
   models:
-    - model: https://raw.githubusercontent.com/SandorDrift23/home-assistant-voice-pe/feature/gpt-live-voice-pe/wake-models/alexa.json
-      id: alexa
+    - model: alexa
+      id: alexa_model
+    # Thresholds come from the cutoff_* globals and the Wake word sensitivity slider.
+    - model: okay_nabu
+      id: okay_nabu_model
+    - model: hey_jarvis
+      id: hey_jarvis_model
+    - model: hey_mycroft
+      id: hey_mycroft_model
     - model: https://raw.githubusercontent.com/SandorDrift23/home-assistant-voice-pe/feature/gpt-live-voice-pe/wake-models/stop.json
       id: stop
   vad:
     model: https://raw.githubusercontent.com/SandorDrift23/home-assistant-voice-pe/feature/gpt-live-voice-pe/wake-models/vad.json
   on_wake_word_detected:
+    - lambda: 'ESP_LOGI("respeaker", "Wake word detected: %s", wake_word.c_str());'
     - if:
         condition:
           switch.is_on: mic_mute
@@ -250,10 +291,101 @@ micro_wake_word:
                 - lambda: "id(voice).start_session();"
 
 script:
+  - id: begin_listening
+    then:
+      - if:
+          condition:
+            lambda: "return id(voice).is_streaming();"
+          then:
+            - lambda: "id(voice).send_interrupt();"
+          else:
+            # publish_state makes the following turn_off write GPIO30 even when
+            # the switch still says off and the chip has already muted.
+            - lambda: "id(mic_mute).publish_state(true);"
+            - switch.turn_off: mic_mute
+            - lambda: "id(voice).start_session();"
+  # The select fires set_action before it stores the new option, so the choice
+  # is passed in instead of read back from the select.
+  - id: apply_wake_word
+    parameters:
+      choice: string
+    then:
+      - lambda: |-
+          id(alexa_model).disable();
+          id(okay_nabu_model).disable();
+          id(hey_jarvis_model).disable();
+          id(hey_mycroft_model).disable();
+          float shown = id(cutoff_alexa);
+          if (choice == "Okay Nabu") {
+            id(okay_nabu_model).enable();
+            shown = id(cutoff_okay_nabu);
+          } else if (choice == "Hey Jarvis") {
+            id(hey_jarvis_model).enable();
+            shown = id(cutoff_hey_jarvis);
+          } else if (choice == "Hey Mycroft") {
+            id(hey_mycroft_model).enable();
+            shown = id(cutoff_hey_mycroft);
+          } else {
+            id(alexa_model).enable();
+          }
+          // Each model keeps its own threshold, so every model gets its stored value.
+          id(alexa_model).set_probability_cutoff((uint8_t) (id(cutoff_alexa) * 255.0f + 0.5f));
+          id(okay_nabu_model).set_probability_cutoff((uint8_t) (id(cutoff_okay_nabu) * 255.0f + 0.5f));
+          id(hey_jarvis_model).set_probability_cutoff((uint8_t) (id(cutoff_hey_jarvis) * 255.0f + 0.5f));
+          id(hey_mycroft_model).set_probability_cutoff((uint8_t) (id(cutoff_hey_mycroft) * 255.0f + 0.5f));
+          id(wake_sensitivity).publish_state(shown);
+          ESP_LOGI("respeaker", "Wake word %s, sensitivity %.2f", choice.c_str(), shown);
+  # The slider is linear in decibels. 100% is 0 dB (the DAC full scale) and
+  # 10% is -40 dB. The AIC3104 DAC steps by 0.5 dB, and set_volume(1.0) is 0 dB,
+  # so attenuation_db maps to 1 - attenuation_db / 63.5.
+  - id: apply_volume
+    then:
+      - lambda: |-
+          float percent = id(volume_slider).state;
+          if (isnan(percent))
+            percent = 60.0f;
+          if (percent < 10.0f)
+            percent = 10.0f;
+          else if (percent > 100.0f)
+            percent = 100.0f;
+          float attenuation_db = 40.0f * (100.0f - percent) / 90.0f;
+          float dac = 1.0f - attenuation_db / 63.5f;
+          id(voice_dac).set_volume(dac);
+          id(volume_show_until) = millis() + 2000;
+          ESP_LOGI("live_voice", "Volume %.0f%%, attenuation %.1f dB, codec %.3f", percent, attenuation_db, dac);
   - id: show_status
     mode: restart
     then:
       - lambda: |-
+          if (millis() < id(credit_until)) {
+            // Three pink dots turn once around the ring, one LED every 50 ms.
+            int head = id(led_pulse) % 12;
+            uint32_t pink = (255u << 16) | (40u << 8) | 180u;
+            uint32_t colors[12];
+            for (int i = 0; i < 12; i++)
+              colors[i] = ((i - head + 12) % 4 == 0) ? pink : 0;
+            id(respeaker).set_led_ring(colors);
+            id(led_pulse) = (head + 1) % 12;
+            id(led_mode) = 4;
+            return;
+          }
+          if (millis() < id(volume_show_until)) {
+            float percent = id(volume_slider).state;
+            if (isnan(percent))
+              percent = 60.0f;
+            int lit = (int) ((percent - 10.0f) / 90.0f * 12.0f + 0.5f);
+            if (lit < 1)
+              lit = 1;
+            else if (lit > 12)
+              lit = 12;
+            uint32_t on = 0x0000A0;
+            uint32_t colors[12] = {0};
+            for (int i = 0; i < lit; i++)
+              colors[i] = on;
+            id(respeaker).set_led_ring(colors);
+            id(led_mode) = -1;
+            return;
+          }
           int mode = 0;
           if (!id(voice).is_connected()) {
             mode = 1;
@@ -301,6 +433,97 @@ globals:
     type: int
     restore_value: no
     initial_value: "0"
+  - id: volume_show_until
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  - id: credit_until
+    type: uint32_t
+    restore_value: no
+    initial_value: "0"
+  # Wake word thresholds, one per model. They survive reboots.
+  - id: cutoff_alexa
+    type: float
+    restore_value: yes
+    initial_value: "0.90"
+  - id: cutoff_okay_nabu
+    type: float
+    restore_value: yes
+    initial_value: "0.90"
+  - id: cutoff_hey_jarvis
+    type: float
+    restore_value: yes
+    initial_value: "0.97"
+  - id: cutoff_hey_mycroft
+    type: float
+    restore_value: yes
+    initial_value: "0.95"
+
+button:
+  - platform: template
+    name: Start listening
+    icon: "mdi:microphone"
+    on_press:
+      - script.execute: begin_listening
+
+number:
+  - platform: template
+    name: Wake word sensitivity
+    id: wake_sensitivity
+    optimistic: true
+    initial_value: 0.90
+    min_value: 0.70
+    max_value: 0.99
+    step: 0.01
+    mode: slider
+    set_action:
+      - lambda: |-
+          std::string choice = id(wake_word_choice).current_option();
+          uint8_t q = (uint8_t) (x * 255.0f + 0.5f);
+          if (choice == "Okay Nabu") {
+            id(cutoff_okay_nabu) = x;
+            id(okay_nabu_model).set_probability_cutoff(q);
+          } else if (choice == "Hey Jarvis") {
+            id(cutoff_hey_jarvis) = x;
+            id(hey_jarvis_model).set_probability_cutoff(q);
+          } else if (choice == "Hey Mycroft") {
+            id(cutoff_hey_mycroft) = x;
+            id(hey_mycroft_model).set_probability_cutoff(q);
+          } else {
+            id(cutoff_alexa) = x;
+            id(alexa_model).set_probability_cutoff(q);
+          }
+          ESP_LOGI("respeaker", "Sensitivity for %s: %.2f", choice.c_str(), x);
+  - platform: template
+    name: Volume
+    id: volume_slider
+    optimistic: true
+    restore_value: true
+    initial_value: 60
+    min_value: 10
+    max_value: 100
+    step: 5
+    mode: slider
+    set_action:
+      - script.execute: apply_volume
+
+select:
+  - platform: template
+    name: Wake word
+    id: wake_word_choice
+    entity_category: config
+    optimistic: true
+    restore_value: true
+    initial_option: Alexa
+    options:
+      - Alexa
+      - Okay Nabu
+      - Hey Jarvis
+      - Hey Mycroft
+    set_action:
+      - script.execute:
+          id: apply_wake_word
+          choice: !lambda "return x.str();"
 
 interval:
   - interval: 50ms
@@ -309,19 +532,10 @@ interval:
 
 binary_sensor:
   - platform: gpio
+    id: center_button
+    internal: true
     pin:
       number: GPIO0
       inverted: true
     on_click:
-      - if:
-          condition:
-            switch.is_on: mic_mute
-          then:
-            - logger.log: "Button ignored while muted"
-          else:
-            - lambda: |-
-                if (id(voice).is_streaming()) {
-                  id(voice).send_interrupt();
-                } else {
-                  id(voice).start_session();
-                }
+      - script.execute: begin_listening
